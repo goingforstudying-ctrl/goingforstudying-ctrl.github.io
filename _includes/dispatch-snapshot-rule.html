@@ -1,0 +1,10 @@
+<figure class="technical-figure" aria-labelledby="dispatch-figure-caption">
+  <div class="technical-figure-heading"><span class="eyebrow">Fig. 01 / Milvus config dispatcher</span><span class="figure-tag">Before the patch</span></div>
+  <div class="event-timeline">
+    <div class="timeline-step"><span class="timeline-number" aria-hidden="true">01</span><div><span class="diagram-kicker">Dispatch</span><strong>Takes the read lock, then calls the handler</strong><p><code>OnEvent</code> runs while <code>ed.mut.RLock()</code> is still held.</p></div><span class="state-badge">holds RLock</span></div>
+    <div class="timeline-step"><span class="timeline-number" aria-hidden="true">02</span><div><span class="diagram-kicker">Handler</span><strong>Re-registers itself from inside the callback</strong><p><code>Register</code> asks for <code>ed.mut.Lock()</code> on the same mutex.</p></div><span class="state-badge">wants Lock</span></div>
+    <div class="timeline-step"><span class="timeline-number" aria-hidden="true">03</span><div><span class="diagram-kicker">RWMutex</span><strong>The writer waits on the reader, the reader waits on the handler</strong><p>Neither can advance. Every later dispatch piles up behind the same lock.</p></div><span class="state-badge">deadlocked</span></div>
+  </div>
+  <div class="timeline-verdict"><span class="diagram-kicker">The patched rule</span><strong>Snapshot under the read lock, release it, then invoke.</strong></div>
+  <figcaption id="dispatch-figure-caption">A handler that calls back into the dispatcher meets its own caller's read lock. The fix runs callbacks after the lock is released.</figcaption>
+</figure>
