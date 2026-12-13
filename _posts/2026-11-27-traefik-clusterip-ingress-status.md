@@ -6,9 +6,7 @@ categories: [kubernetes, networking]
 excerpt: "Traefik worked fine on a ClusterIP service, but every Ingress came out with an empty Address and ArgoCD never stopped waiting. The cause was one loop with nothing to iterate."
 ---
 
-The first time I saw this in the wild was in an IPv6-only cluster. Traefik was exposed with a plain ClusterIP service, which sounds wrong until you remember that in an IPv6-only setup the cluster IP can be fully routable. Traffic flowed, TLS terminated, everything worked. And yet every Ingress object came out with an empty `Address` field, which made ArgoCD treat each one as permanently unfinished. Sync succeeded, health never settled.
-
-The annoying part was that ingress-nginx, running in the same cluster on the same kind of service, filled the field in without any fuss. So this wasn't a Kubernetes quirk. Traefik was choosing to say nothing.
+[telmich reported this](https://github.com/traefik/traefik/issues/13324) while migrating an IPv6-only cluster from ingress-nginx to Traefik. The Traefik service used a routable ClusterIP in their setup, but the Ingress objects still showed an empty `Address`. Argo CD was waiting for that status field before it would mark them healthy. Ingress-nginx already filled it in for the same kind of service.
 
 ## Where the address is supposed to come from
 
@@ -31,7 +29,7 @@ Nothing crashes here. That's what makes it nasty. An ordinary ClusterIP service 
 
 ## The fallback that was missing
 
-The fix, which landed in traefik/traefik#13357, keeps the externalIPs behavior intact and adds the fallback nginx-ingress already had: when the service has no external IPs but does have a cluster IP, publish the cluster IP.
+The fix, which landed in [Traefik #13357](https://github.com/traefik/traefik/pull/13357), keeps the externalIPs behavior intact and adds the fallback nginx-ingress already had: when the service has no external IPs but does have a cluster IP, publish the cluster IP.
 
 ```go
 if len(service.Spec.ExternalIPs) > 0 {
@@ -61,10 +59,14 @@ The test additions are small but they cover the three shapes a ClusterIP service
 
 The most subtle change is one line in an existing fixture. The pre-existing ClusterIP test, which expects externalIPs `1.2.3.4` and `5.6.7.8` in the status, gained a `clusterIP: 10.0.0.99`. That line is there to prove precedence: with both fields populated, the published addresses are still the externalIPs, and the cluster IP stays quiet. Without it, a future refactor that accidentally prefers the cluster IP would pass every test.
 
-There's also a documentation update, and it doesn't just describe the new behavior — it warns about it. A cluster IP may only be reachable from inside the cluster, so if external-dns is generating records from ingress status, those records can point at an address outside clients can't resolve. The fallback is right for the IPv6-only case that motivated it, where the cluster IP is routable, but it's not free of consequences for everyone else.
+There's also a documentation update, and it doesn't just describe the new behavior — it warns about it. A cluster IP may only be reachable from inside the cluster, so if external-dns is generating records from ingress status, those records can point at an address external clients can resolve but can't reach. The fallback is right for the IPv6-only case that motivated it, where the cluster IP is routable, but it's not free of consequences for everyone else.
 
 ## Who actually hits this
 
 Anyone running Traefik with `publishedService` pointing at a ClusterIP service and no `externalIPs` — which is the default shape of that service — gets a blank `Address` on every Ingress. Most people never notice because nothing they use reads the field. The ones who do notice are running GitOps tooling or DNS automation on top of ingress status, and for them the blank field isn't cosmetic; it's a stuck sync or a missing record. In IPv6-only clusters, where publishing the cluster IP is precisely the correct answer, the old behavior was a straight regression against what nginx-ingress does out of the box.
+
+## What happened after it shipped
+
+The fallback shipped in [Traefik Proxy v3.8.1](https://github.com/traefik/traefik/releases/tag/v3.8.1) and reached the Helm chart in [v43.2.0](https://github.com/traefik/traefik-helm-chart/releases/tag/v43.2.0). After deploying that chart, [telmich confirmed](https://github.com/traefik/traefik/issues/13324#issuecomment-7594633258) that all their Ingresses showed the ClusterIP. The result unblocked their ingress-nginx migration.
 
 What I took away from this one: a loop over a slice that happens to be empty is a silent policy decision. Kubernetes API objects are full of optional list fields, and "iterate the list" only works if the list is the thing you actually want to publish. When the list is empty, the code should know what that means — here it meant "look one field over," and for years nobody did.
