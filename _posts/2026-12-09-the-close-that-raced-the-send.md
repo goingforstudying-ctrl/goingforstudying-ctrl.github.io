@@ -3,7 +3,7 @@ layout: post
 title: "The close that raced the send"
 permalink: /notes/the-close-that-raced-the-send/
 categories: [concurrency, go, mqtt]
-excerpt: "Stop closed a channel that serf's forwarder goroutines were still sending on. The race detector caught it in a test; in production it was a panic instead of a clean shutdown."
+excerpt: "Stop closed a channel that serf's forwarder goroutines were still sending on. The race detector caught it in a test; the same interleaving can panic instead of shutting down cleanly."
 ---
 
 The race detector pointed at two stacks that each made sense on their own:
@@ -22,7 +22,7 @@ Previous read at 0x00c000220c50 by goroutine 28:
 
 This fell out of comqtt's cluster tests under `-race`, specifically `TestSendToOthers`. Shutdown-adjacent race warnings are common enough that I almost filed it as test noise, but the stacks said otherwise. `Membership.Stop()` did `Leave`, `Shutdown`, and then `close(m.serfCh)`. Serf's `Shutdown()` closes its internal `shutdownCh` and starts winding down, but it never waits for the `serfQueries.stream()` goroutine that forwards events into the channel we handed it. If an event is still queued when we close, that forwarder's `select` can pick the event case over the shutdown case and send on the channel we just closed.
 
-On a broker shutting down while gossip traffic is still flowing — which is exactly what a rolling restart looks like — that's a `send on closed channel` panic instead of a clean exit.
+A rolling restart can put shutdown and gossip traffic on the same timeline. If the send happens after the close, Go panics with `send on closed channel`.
 
 ## The receiver was closing the sender's channel
 
@@ -66,10 +66,10 @@ func (m *Membership) eventLoop() {
 
 I went through the alternatives before settling on this. Waiting for serf's forwarder goroutines to finish before closing would be the textbook answer, but serf doesn't expose a way to wait on them — that's an upstream API change, and a much bigger one. Draining `serfCh` after shutdown doesn't fix the ownership problem; there's always another event behind the drain. Signaling our own loop and leaving the sender's channel alone was the smallest change that made the ownership honest. That's the version in [the PR](https://github.com/wind-c/comqtt/pull/201).
 
-One edge case I accepted deliberately: events that arrive after `doneCh` closes are dropped instead of forwarded. The node is leaving the cluster anyway; a membership update delivered to a broker mid-shutdown has nowhere useful to go.
+`doneCh` tells the loop to stop; it does not impose a strict cutoff on event delivery. When the stop case and an event are both ready, Go's `select` can pick the event. Once the loop returns it stops consuming events. This fix does not promise to drain all queued events either.
 
-## Reproducing the interleaving on purpose
+## Testing shutdown under concurrent sends
 
-The regression test, `TestStopRacingEventSend`, hammers `serfCh` with sends from a goroutine while `Stop()` runs — the same interleaving the race detector reported, but deterministic enough to fail reliably on the old code. It also calls `Stop()` twice, covering the double-close case. On the old code it panics immediately with `send on closed channel`. With the fix, the whole `./cluster/...` tree passes under `-race -count=2 -shuffle=on`, including `TestSendToOthers`, which had been flaky precisely because it occasionally hit this same interleaving by accident.
+`TestStopRacingEventSend` keeps a goroutine sending to `serfCh`, waits briefly, then calls `Stop()` twice before stopping the sender. That stresses the send-versus-close path and checks repeated shutdown, without forcing a specific interleaving. The [upstream PR](https://github.com/wind-c/comqtt/pull/201) reports an earlier race in `TestSendToOthers` and a passing `./cluster/...` run with `-race -count=2 -shuffle=on` after the fix.
 
 Who hits this: anyone running comqtt as a clustered MQTT broker with serf discovery, during any shutdown that happens under gossip load — rolling deploys, node replacement, autoscaling down. The failure mode is a panic in the middle of the broker's exit path, which turns a graceful leave into a crash and whatever session churn comes with it. Shutdown bugs are easy to dismiss because they happen when the process is ending anyway; a panic that loses in-flight messages and masks the exit code is a worse ending than the one you planned.
