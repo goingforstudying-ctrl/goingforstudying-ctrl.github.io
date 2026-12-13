@@ -1,9 +1,9 @@
 ---
 layout: post
-title: "A failed rollback could take down every job behind it"
+title: "When one failed rollback stalled other Ballista jobs"
 permalink: /notes/ballista-rollback-failure-hang/
 categories: [distributed-systems, schedulers]
-excerpt: "Ballista's executor-loss path used `?` on a stage rollback. When the rollback itself failed, the job hung, and so did every job after it in the cache."
+excerpt: "One failed stage rollback could cut Ballista's executor-loss recovery short, leaving other jobs that needed the same executor recovery waiting."
 ---
 
 An executor dies. The scheduler walks its active jobs, rolls back the stages that touched the dead machine, and life goes on. That's the recovery loop Ballista runs on every executor loss, and on the surface it looks straightforward.
@@ -14,7 +14,7 @@ The line that caught my attention was one character long:
 let reset = graph.reset_stages_on_lost_executor(executor_id)?;
 ```
 
-That `?` is the whole bug. When a rollback fails, the error propagates out of `executor_lost` entirely. The job that was being rolled back is left half-reset, with tasks still `Running` against a machine that no longer exists. Every job after it in the cache iteration never gets its tasks reset at all. And `on_executor_lost`, the caller, just logs the error. From the outside, the cluster looks healthy while the jobs stop making progress.
+That `?` is the whole bug. When a rollback fails, the error propagates out of `executor_lost` entirely. The job that was being rolled back is left half-reset, with tasks still `Running` against a machine that no longer exists. The caller, `on_executor_lost`, logs the error. Jobs later in that recovery pass never get their rollback attempt, so other jobs that needed work from the same lost executor can stop making progress too.
 
 I found this while reading the executor-loss path for a related report: TPC-H queries hanging indefinitely after Kubernetes OOM-killed some executors. The schedulers' logs for those runs were never captured, so the original cause stayed unconfirmed. But reading the code with that hang shape in mind made this path visible.
 
@@ -24,7 +24,7 @@ A stage rollback in Ballista isn't bookkeeping. When an executor is lost, the sc
 
 So the scheduler's recovery path has a failure mode it wasn't handling. Not a hypothetical one: a plan shape the codebase already acknowledges, hit at exactly the wrong moment.
 
-The consequences stack in a specific order. First, the failing job ends up in a state the rest of the system doesn't know how to drive forward. `reset_stages_internal` has already marked some of its tasks failed, but no failure event is posted, so the job isn't recorded as failed either. Its remaining tasks sit in `Running` forever. Second, the `?` short-circuits the loop. Every other active job sharing that dead executor never gets its own rollback attempt, even though those rollbacks would have succeeded. One bad plan rewrite holds the whole cache hostage.
+The consequences stack in a specific order. First, the failing job ends up in a state the rest of the system doesn't know how to drive forward. `reset_stages_internal` has already marked some of its tasks failed, but no failure event is posted, so the job isn't recorded as failed either. Its remaining tasks sit in `Running` forever. Second, the `?` short-circuits the loop. Later jobs in that pass miss their own rollback attempt even if their plans could have been rewritten successfully.
 
 ## Fail the one job, recover the rest
 
@@ -65,4 +65,6 @@ The hang shape in the original report was a job that stopped progressing after i
 
 If you run Ballista against spot instances, autoscaled node pools, or anything with a non-trivial executor-churn rate, this is the path that decides whether a lost machine is a blip or a stuck query. The default response to "this job can't be recovered" should be a failure event, not a hang.
 
-My [Ballista PR #2860](https://github.com/apache/datafusion-ballista/pull/2860) merged on November 15, 2026. [Rollback fix and regression tests](https://github.com/apache/datafusion-ballista/pull/2860/files).
+## What shipped
+
+[Ballista PR #2860](https://github.com/apache/datafusion-ballista/pull/2860) shipped in [Apache DataFusion Ballista 56.0.0](https://datafusion.apache.org/blog/2026/11/29/datafusion-ballista-56.0.0/) and is credited in the [release changelog](https://datafusion.apache.org/ballista/changelog/56.0.0.html). When stage rollback fails after executor loss, the scheduler now reports the affected job as failed and continues recovering other jobs. The [two regression tests](https://github.com/apache/datafusion-ballista/pull/2860/files) check the failure outcome and that another job's stage rolls back. They do not establish what caused the original Kubernetes hang.
