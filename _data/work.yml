@@ -1,3 +1,22 @@
+- project: Traefik
+  area: Kubernetes networking
+  short: Restore missing Ingress addresses
+  number: 13357
+  url: https://github.com/traefik/traefik/pull/13357
+  note: /notes/traefik-clusterip-ingress-status/
+  description: "Published the ClusterIP only when no external IPs were configured. The original reporter confirmed the fix after upgrading to Helm chart v43.2.0."
+- project: Apache DataFusion Ballista
+  area: Distributed execution
+  short: Fail jobs rather than leave them hanging
+  number: 2860
+  url: https://github.com/apache/datafusion-ballista/pull/2860
+  description: "Made the scheduler fail affected jobs explicitly if executor-loss rollback fails. Shipped in Ballista 56.0.0."
+- project: Back In Time
+  area: Concurrent file updates
+  short: Prevent configuration loss during startup
+  number: 2653
+  url: https://github.com/bit-team/backintime/pull/2653
+  description: "Prevented a concurrent startup repair from wiping configuration. The fix shipped in Back In Time 1.7.0."
 - project: TensorFlow
   area: ML framework correctness
   short: Correct gradients at zero

@@ -1,3 +1,8 @@
+- url: /notes/traefik-clusterip-ingress-status/
+  project: Traefik
+  label: Kubernetes networking
+  group: systems
+  source: https://github.com/traefik/traefik/pull/13357
 - url: /notes/tensorflow-zero-gradient/
   project: TensorFlow
   label: ML framework correctness
