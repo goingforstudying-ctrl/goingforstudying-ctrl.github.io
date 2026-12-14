@@ -28,7 +28,7 @@ The consequences stack in a specific order. First, the failing job ends up in a 
 
 ## Fail the one job, recover the rest
 
-The fix is to treat a failed rollback the way `executor_lost` already treats the other "this job can't survive the loss" cases. A pipelined job can't survive losing an executor because its tasks stream to each other — there's nothing to roll back to. A job whose `DataFrame::cache()` data lived on the lost executor can't survive because its graph can't re-run another job's output. Both of those already funnel through a shared "fail this job with a clear reason" path in the same function.
+When this patch landed, the scheduler already had an explicit failure path for jobs it could not recover, including pipelined jobs and jobs that had lost cached input. The patch routes a rollback error through that same path.
 
 A rollback failure is the same kind of outcome. The graph is half-reset; it can never make progress again. The only thing left to do is name the failure and keep going.
 
@@ -47,7 +47,7 @@ match graph.reset_stages_on_lost_executor(executor_id) {
 }
 ```
 
-The `match` is doing two things at once. The `Ok` arm is the original behavior, unchanged. The `Err` arm produces the same "cannot survive" reason the pipelined and lost-cache branches produce, which flows into the existing job-failure path. That path posts the failure event, releases the job's resources, and lets the loop move on to the next job in the cache.
+The `Ok` arm keeps the existing recovery behavior. The `Err` arm reports why this job could not recover. The shared failure path posts the event, releases the job's resources, and lets the loop move on to the next job.
 
 The shape of the change matters more than the size. I'm not adding a new recovery mechanism or changing the semantics of rollback. I'm routing a third failure mode into machinery that was already there for two others. That makes it easy to review: if the existing "cannot survive" path is correct, this one is too.
 
@@ -68,3 +68,5 @@ If you run Ballista against spot instances, autoscaled node pools, or anything w
 ## What shipped
 
 [Ballista PR #2860](https://github.com/apache/datafusion-ballista/pull/2860) shipped in [Apache DataFusion Ballista 56.0.0](https://datafusion.apache.org/blog/2026/11/29/datafusion-ballista-56.0.0/) and is credited in the [release changelog](https://datafusion.apache.org/ballista/changelog/56.0.0.html). When stage rollback fails after executor loss, the scheduler now reports the affected job as failed and continues recovering other jobs. The [two regression tests](https://github.com/apache/datafusion-ballista/pull/2860/files) check the failure outcome and that another job's stage rolls back. They do not establish what caused the original Kubernetes hang.
+
+The same release separately shipped [cache rebuild and resume for eligible queries](https://github.com/apache/datafusion-ballista/pull/2730), so losing cached data is no longer always fatal. Apache also publishes a [matching 56.0.0 scheduler container](https://github.com/apache/datafusion-ballista/pkgs/container/datafusion-ballista-scheduler/1659327188?tag=56.0.0).
