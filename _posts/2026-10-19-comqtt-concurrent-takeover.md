@@ -3,63 +3,23 @@ layout: post
 title: "The reconnect that connected and then went dark"
 permalink: /notes/comqtt-concurrent-takeover/
 categories: [concurrency, distributed-systems]
-excerpt: "Two MQTT connections with the same client id could both pass session takeover, leaving one live but invisible to the broker. A striped lock and an identity-checked delete fixed it."
+excerpt: "A device reconnected to comqtt but stopped receiving messages. The fix made same-ID takeover atomic and stopped stale cleanup from removing the replacement connection."
 ---
 
-A device on a flaky network reconnects to the broker. The broker says you're connected. And then nothing arrives. Your subscriptions are still live, the socket is fine, publishes are flowing through the broker — just not to you. I hit this with comqtt, and it turned into one of those bugs where the failure mode is silence, which is the worst kind to chase because every health check insists the client is fine.
+A device in my setup reconnected to comqtt and looked connected, but it stopped receiving messages. The socket being open told me the connection was alive. It didn’t tell me the broker still knew where to deliver its messages.
 
-The path involved is session takeover. When a client connects with a client id that's already registered, MQTT says the broker must disconnect the old connection and hand the session to the new one ([MQTT-3.1.4-3]). In comqtt that handoff lived in `attachClient`:
+## A handoff needs one owner
 
-```go
-sessionPresent := s.inheritClientSession(pk, cl) // get + disconnect + delete existing
-s.Clients.Add(cl)
-```
+[MQTT 5.0 §3.1.4](https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html) requires a broker to disconnect an existing connection when a new one takes over the same client ID. That’s about the connection; whether the stored session resumes depends on the session settings.
 
-Two lines, with nothing synchronizing between them and nothing serializing the pair across goroutines. So when two connects with the same id arrive at once — a device retrying while its old connection is still half-open, completely normal on a bad network — both goroutines can run `inheritClientSession` before either one adds itself. Both see "no existing session." Both call `Add`. The map keeps the last write.
+In comqtt, session takeover and registration were separate operations. Two overlapping reconnects could each proceed before the other was visible in the registry. One connection would then be left open but no longer registered. Cleanup had the opposite problem: it removed entries by client ID alone, so an old connection could remove the newer registration.
 
-The loser is the interesting one. Its socket is still open, its read loop is still running, it believes it has a session. But it's no longer in `Clients`, so every publish addressed to its subscriptions goes through `Clients.Get` — which returns the other connection. Silent message loss on a connection that looks perfectly healthy from the outside.
+The fix serializes takeover and registration for the same ID with a striped lock, released before the connection acknowledgment. IDs on different stripes don’t contend for that lock; IDs sharing a stripe still can. The number of locks stays fixed without keeping a lock per client.
 
-And the loser gets one last bite on the way down: when it finally disconnects, cleanup called `s.Clients.Delete(cl.ID)` unconditionally. That delete doesn't care whose entry it removes — it could knock the *winner* out of the registry too.
+Cleanup now removes an entry only if it still points to the exact connection being cleaned up. The expiry sweep uses the same check so that an old snapshot can’t remove a replacement. This patch addresses the broker’s local registry, not how peers order session changes across nodes.
 
-## The fix, in two pieces
+## What shipped
 
-First, serialize the inherit-and-add pair per client id. I added a small striped lock — 64 mutexes keyed by FNV-32a of the client id — so takeovers of the same id are atomic, while unrelated ids never block each other:
+The regression test checks that only one connection remains registered after overlapping takeovers and that closing it clears the registry. [Maintainer wind-c](https://github.com/wind-c/comqtt/pull/185#pullrequestreview-5568105137) ran it independently with the race detector: it failed in all five runs against the old code and passed on the fix branch. [PR #185](https://github.com/wind-c/comqtt/pull/185) shipped in [comqtt v2.6.7](https://github.com/wind-c/comqtt/releases/tag/v2.6.7).
 
-```go
-unlock := s.establishMu.lock(cl.ID)
-sessionPresent := s.inheritClientSession(pk, cl)
-s.Clients.Add(cl) // [MQTT-4.1.0-1]
-unlock()
-```
-
-Now each duplicate connect properly disconnects its predecessor, and exactly one connection survives.
-
-Second, make deletes identity-checked. The registry grew a `CompareAndDelete` that removes an entry only if the map still holds that exact client pointer:
-
-```go
-func (cl *Clients) CompareAndDelete(id string, val *Client) bool {
-	cl.Lock()
-	defer cl.Unlock()
-	if cur, ok := cl.internal[id]; ok && cur == val {
-		delete(cl.internal, id)
-		return true
-	}
-	return false
-}
-```
-
-A stale cleanup path can now only remove itself, never whoever replaced it. The session-expiry sweeper had the same dangerous shape — snapshot the map, decide a disconnected client has expired, delete by id, with a fresh reconnection able to slip in between — so `clearExpiredClients` uses `CompareAndDelete` too.
-
-## Why stripes instead of something simpler
-
-One broker-wide mutex around `attachClient` would also close the race, but it serializes every connect in the process behind a takeover. A per-id map of locks avoids that, but then the locks themselves need lifecycle management — when do you delete a lock, and who deletes it while someone else is about to lock it? Stripes are the boring middle ground: bounded memory, no lifecycle, and a collision just means two unrelated ids occasionally wait a few microseconds for each other. The critical section is a map lookup and a disconnect; that's a fine price.
-
-## Making the race deterministic
-
-The hard part of testing a window this small is forcing it open. I used a hook: `takeoverBarrierHook` parks every connection inside `OnSessionEstablish` on a channel until released. The test spins up sixteen connections with client id `"zen"` over `net.Pipe`, waits for all sixteen to arrive at the barrier, then releases them together.
-
-Before the fix: one of fifteen duplicates got disconnected; the rest stayed live but invisible to the broker. After: exactly one survivor, and closing it drops the id from the registry completely. `go test -race ./mqtt/...` is clean, and I ran the new test with `-count=10` to make sure it isn't flaky. That's in [the PR](https://github.com/wind-c/comqtt/pull/185) if you want the full packet bytes for the hand-rolled CONNECT frame.
-
-One edge I deliberately left alone: `cluster/agent.go` deletes clients by id in response to peer messages, with its own cross-node ordering semantics. It probably deserves the same identity-checked treatment, but the ordering story there is different enough that it wants its own look rather than a drive-by in this patch.
-
-Who hits this in production: anyone running comqtt in front of clients that reconnect aggressively — IoT fleets on cellular, devices bouncing between access points, mobile apps in elevators. The window is small, but the cost of hitting it is a silently deaf device, and those are the tickets that take weeks because nothing looks broken.
+The lesson I’d reuse: serialize the handoff, and make cleanup prove it still owns the entry it’s about to remove. Fixing only one side leaves the other free to undo it.
