@@ -8,7 +8,7 @@ excerpt: "A dbt filter on a field the resolver never read turned off every asset
 
 The DAG run was green. Every task succeeded, every model built, and not a single dataset event came out of it.
 
-That was the report in astronomer-cosmos#2948: after upgrading Cosmos from 1.15.0 to 1.15.1, a WATCHER-mode `DbtDag` on Airflow 3 completed cleanly but emitted zero assets — for every model. Downstream DAGs scheduled on those assets simply never fired. Nothing in the task logs explained why, because the one log line that knew the answer was written at DEBUG.
+That was what [hellowithchicken reported on MWAA](https://github.com/astronomer/astronomer-cosmos/issues/2948): after upgrading Cosmos from 1.15.0 to 1.15.1, a WATCHER-mode `DbtDag` on Airflow 3 completed but emitted no assets. The namespace failure was logged at DEBUG, so it was easy to miss at ordinary logging levels.
 
 The trigger turned out to be a line of YAML that dbt itself documents:
 
@@ -64,7 +64,7 @@ except (AttributeError, KeyError, TypeError, OSError, yaml.YAMLError, TemplateEr
     return None
 ```
 
-Returning `None` from this function means zero datasets for the entire run. That's a WARNING by any honest definition. The original bug survived precisely because the only witness was a DEBUG line in a deployment where nobody runs DEBUG.
+Without a namespace, this code skips dataset emission. A warning makes that decision visible at ordinary logging levels.
 
 ## The edges I left in
 
@@ -74,4 +74,6 @@ I also added tests for the fields that must *not* matter: a `role_arn` with an e
 
 The regression test for the reported case builds a profile with `as_number` on `threads` and `connect_timeout`, `as_bool` on `use_ssl`, and asserts the namespace still resolves to `postgres://dbhost:5433`. That's the whole bug in one assertion: fields the resolver doesn't read shouldn't decide whether you get datasets at all.
 
-If you run WATCHER mode with asset-scheduled downstream DAGs — MWAA, Airflow 3, the setup from the issue — this was the difference between a working schedule and a silently empty one. My [astronomer-cosmos PR #2950](https://github.com/astronomer/astronomer-cosmos/pull/2950) merged on September 8, 2026. [Implementation and tests](https://github.com/astronomer/astronomer-cosmos/pull/2950/files).
+The maintainer’s Glue and Spark review helped catch a problem with validating fields too early: a valid fallback can supply the value the resolver actually needs. The final regression tests cover those fallbacks and reject invalid resolved namespaces.
+
+[PR #2950](https://github.com/astronomer/astronomer-cosmos/pull/2950) shipped in [Cosmos 1.16.0](https://github.com/astronomer/astronomer-cosmos/releases/tag/astronomer-cosmos-v1.16.0), with a [published package on PyPI](https://pypi.org/project/astronomer-cosmos/1.16.0/). The tests verify namespace derivation; I haven't verified that the original reporter redeployed or that their downstream DAGs ran after the fix.
