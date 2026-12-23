@@ -8,7 +8,7 @@ excerpt: "Two shared MQTT groups on one filter, one node. When the last member o
 
 I was running a three-node [comqtt](https://github.com/wind-c/comqtt) cluster with two shared subscription groups, `$share/g1/a/b` and `$share/g2/a/b`, both subscribed on the same node. Shared subscriptions are the MQTT pattern where a group of clients splits a topic's messages between them, and comqtt tracks which node holds members of which group in a raft-backed registry so publishers can forward messages to the right place.
 
-I unsubscribed the last client in g1. Then I published to `a/b` and watched g1's message disappear. Not delayed, not redelivered — forwarded to my node, which no longer had anyone in g1, and dropped on the floor. A raft `Lookup("$share/g1/a/b")` kept returning my node forever. Nothing ever repaired it. Disconnecting the client instead of unsubscribing cleanly produced the same corpse of a registration.
+I unsubscribed the last client in g1. Then I published to `a/b` and watched g1's message disappear. Not delayed, not redelivered — forwarded to my node, which no longer had anyone in g1, and dropped on the floor. The Raft lookup kept returning the node even after its last g1 member was gone. Disconnecting the client rather than unsubscribing cleanly reached the same cleanup path.
 
 ## One count for subscribe, a different count for unsubscribe
 
@@ -64,7 +64,7 @@ if len(candidates) == 0 {
 n := candidates[rand.Intn(len(candidates))]
 ```
 
-Now the message lands on a remote member of the group instead of being dropped. There might be a cleverer way to handle the stale-lookup corner, but forwarding to another member is strictly better than a silent drop.
+Now the broker can choose another node from the lookup when one is available instead of suppressing the forward just because the local node is listed. If there is no remote candidate, no forward is selected; even a remote candidate is not a guarantee of delivery, since its membership or connection can have changed.
 
 ## The slice that raft rewrote under its readers
 
@@ -87,12 +87,12 @@ func (k *KV) Get(key string) []string {
 return append([]string(nil), k.data[key]...)
 ```
 
-One more while I was in there: `OnWillSent` re-submitted last-will packets to the cluster even though the publish path had already forwarded them, so shared groups whose local member got the will received a second copy from a remote holder. The hook now stays out of the way for normal topics and only still forwards `$SYS` messages, which the publish path never sends to the cluster.
+During review, maintainer [wind-c identified a last-will duplication regression](https://github.com/wind-c/comqtt/pull/203#pullrequestreview-6323732556) in the new forwarding logic. `OnWillSent` re-submitted last-will packets even though the publish path had already handled the forward. Now that `pickNodes` could select a remote node, that second submit could give a shared group another copy after successful local delivery. The final hook leaves normal topics to the publish path and forwards only `$SYS` wills, which do not go through that path.
 
 ## Proving each one
 
-Every new test fails on the old code. `TestUnsubscribeSharedCountIsPerGroup` puts two groups on one filter and asserts the per-group count hits zero. `TestPickNodesSharedSkipsLocalAfterFailedDelivery` covers the failed-delivery case, and `TestPickNodesSharedNeverPicksLocal` hammers the random pick a hundred times to make sure the local node is never selected. `TestKV_Get` tampers with the returned slice and asserts the store is untouched, and `TestOnWillSentDoesNotResubmitWill` records cluster sends behind a stub membership. The full mqtt and cluster suites pass, including `-race` on the three-node raft cluster test.
+The tests cover each defect separately. `TestUnsubscribeSharedCountIsPerGroup` puts two groups on one filter and asserts the per-group count hits zero. `TestPickNodesSharedSkipsLocalAfterFailedDelivery` covers the failed-delivery case, and `TestPickNodesSharedNeverPicksLocal` hammers the random pick a hundred times to make sure the local node is never selected. `TestKV_Get` tampers with the returned slice and asserts the store is untouched, and `TestOnWillSentDoesNotResubmitWill` records cluster sends behind a stub membership. The PR reports passing mqtt and cluster suites, including the three-node Raft race test. [wind-c independently reproduced the initial three defects](https://github.com/wind-c/comqtt/pull/203#pullrequestreview-6323732556) and [later verified](https://github.com/wind-c/comqtt/pull/203#pullrequestreview-6325719237) that the last-will regression test failed before the hook correction and passed after it, with race-enabled mqtt, cluster and raft suites passing.
 
-All of this landed in [comqtt #203](https://github.com/wind-c/comqtt/pull/203). If you run clustered comqtt with more than one shared group per filter — a pretty normal shape for horizontally scaled consumers — the first bug alone is worth the upgrade: every group that ever emptied out on a node left a permanent ghost registration steering messages into the void, and the only cleanup was a restart.
+All of this landed in [comqtt #203](https://github.com/wind-c/comqtt/pull/203) on December 14 and shipped in the [stable v2.6.8 release](https://github.com/wind-c/comqtt/releases/tag/v2.6.8) on December 23. The changelog credits the per-group unsubscribe count, forwarding candidate selection, Raft KV copy and last-will correction. The release ships the fixes for the reported scenarios; the unit and race tests support those behaviors, not a guarantee of delivery in a live cluster or a verified production rollout.
 
-What stuck with me is how the counting bug hid. Two counters, both named like they measure the same thing, differing only in scope. The system wasn't wrong often — it was wrong exactly once per group per filter, at the moment the group emptied, which is also the moment nobody is watching that group anymore.
+What stuck with me is how the counting bug hid. Two counters, both named like they measure the same thing, differing only in scope. The discrepancy matters precisely when one group empties while another group on the same filter still has members, which is also when nobody may be watching the departing group anymore.
