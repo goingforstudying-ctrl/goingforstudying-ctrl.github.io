@@ -66,3 +66,7 @@ This is a cleanup-order test, not a live-mount errno test: `EBUSY` comes from th
 [Erik Sipsma's follow-up #14952](https://github.com/dagger/dagger/pull/14952) corrected the original errno comment and applied the same non-recursive cleanup rule to two Linux snapshot mount implementations. Both the safeguard and the corrected comment are in the [v1.0.0-beta.22 executor code](https://github.com/dagger/dagger/blob/v1.0.0-beta.22/engine/engineutil/executor_spec.go).
 
 The safeguard protects mounted contents when unmount fails. It does not detach the busy mount itself. That was addressed separately in [Sipsma's #15041](https://github.com/dagger/dagger/pull/15041).
+
+The original non-recursive cleanup is now present in [Dagger v1.0.0](https://github.com/dagger/dagger/releases/tag/v1.0.0), released December 21. The stable tag retains both the [executor safeguard](https://github.com/dagger/dagger/blob/v1.0.0/engine/engineutil/executor_spec.go) and the [stubbed-unmount regression test](https://github.com/dagger/dagger/blob/v1.0.0/engine/engineutil/executor_spec_test.go).
+
+The same failure pattern also turned up in a different project. In [BuildKit issue #7566](https://github.com/moby/buildkit/issues/7566), the reporter cited #14811 and Sipsma's #14952 as precedent for a similar cleanup bug. That is a cross-project reference, not evidence that BuildKit has shipped the fix.
