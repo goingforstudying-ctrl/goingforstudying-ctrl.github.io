@@ -16,4 +16,6 @@ Review caught a gap in that rule: some ownership lookups ran outside the code th
 
 The regression tests inject unexpected failures across all nine handlers and check both sides of the boundary: the response contains the fixed message and no injected diagnostic detail, and the server logger is called. They cover failed ownership lookups as well as later failures. The logger assertion checks that the code hands the exception off for logging, not that a particular deployment stores or routes it correctly.
 
-The PR merged on December 12. I haven't verified which release first includes it. This change is scoped to SQL Lab editor-state views; it doesn't claim to change error handling across Superset. The useful question I took from review is one I can apply to any API: which facts help the caller decide what to do next, and which are only useful to the operator?
+The PR merged on December 12. I haven't verified which release first includes it. This change is scoped to SQL Lab editor-state views; it doesn't claim to change error handling across Superset. Four days after the merge, Jazib cited the SQL Lab change as a precedent for both the generic error response and the regression-test pattern in [a separate datasets API proposal](https://github.com/apache/superset/pull/47747). That is a separate contribution, not a deployment report.
+
+The useful question I took from review is one I can apply to any API: which facts help the caller decide what to do next, and which are only useful to the operator?
