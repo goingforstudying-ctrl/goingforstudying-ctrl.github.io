@@ -20,4 +20,6 @@ The wrappers still needed to close what they owned. But cleanup crossed another 
 
 The final PR head had 181 passing focused tests and a green unit-test job. That was separate from the Linux socket comparison above; I didn't repeat that comparison on the final head.
 
-The fix shipped in [OGX v1.4.0](https://github.com/ogx-ai/ogx/releases/tag/v1.4.0) as PR #6506, and the maintainer closed the original report as resolved. I haven't seen a deployment confirmation from the original reporter. The check I’d keep for the next streaming bug: make sure the baseline visibly fails before trusting a green result from the patch.
+The fix shipped in [OGX v1.4.0](https://github.com/ogx-ai/ogx/releases/tag/v1.4.0) as PR #6506, and the maintainer closed the original report as resolved. I haven't seen a deployment confirmation from the original reporter. The [v2.0.0 source](https://github.com/ogx-ai/ogx/blob/v2.0.0/tests/unit/server/test_sse_stream_utils.py#L83-L126) still includes the inference-disconnect cleanup regression. Both the wheel and source archive have [PyPI publication attestations](https://pypi.org/project/ogx/2.0.0/#files) identifying the v2.0.0 publishing commit. That links the release artifacts to the source revision; it is not a repeat of the socket experiment against the released package.
+
+The check I’d keep for the next streaming bug: make sure the baseline visibly fails before trusting a green result from the patch.
