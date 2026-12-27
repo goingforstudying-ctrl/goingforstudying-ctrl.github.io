@@ -46,6 +46,8 @@ Tatiana Al-Chueyr built the compatibility follow-up in [#3267](https://github.co
 - A node with no recorded status still waits for the producer's retry. It can then build on the consumer's first attempt, including when that consumer has zero retries.
 - A consumer whose node already succeeded keeps that result while the producer is waiting for its retry. Airflow 3.4 and later keep failed-attempt XComs scoped to that attempt, so consumers on those versions still wait for the producer's retry.
 
+There is a separate rule that determines *whether* an upstream-skipped node can build on its first attempt. In the same release, [m1racoli's #3207](https://github.com/astronomer/astronomer-cosmos/pull/3207) extended first-attempt fallback to consumers with zero retries, including downstream tasks manually cleared with a failed upstream. If a consumer is assigned to a different queue and has a retry left on `watcher_dbt_retry_queue`, it can still defer the build to that retry; without a retry left, it runs on its own queue. Tatiana's [#3266 integration test](https://github.com/astronomer/astronomer-cosmos/pull/3266) covers that clearing behavior, not the producer-retry timing change in #3003/#3267. The [official WATCHER retry history](https://astronomer.github.io/astronomer-cosmos/guides/run_dbt/airflow-worker/watcher-retry-history.html) distinguishes these two decisions by Cosmos and Airflow version.
+
 The final trigger carries the producer state with the node-failed event, rather than adding a general producer-up-for-retry event. This keeps the decision in the consumer consistent with the observation that woke it.
 
 ## Measuring the remaining wait
