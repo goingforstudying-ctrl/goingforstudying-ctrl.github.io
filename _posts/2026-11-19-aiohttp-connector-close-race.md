@@ -8,7 +8,7 @@ excerpt: "aiohttp's TCPConnector tore down its DNS resolver before marking itsel
 
 A voice agent I was reading about crashed during shutdown with an exception that shouldn't exist: `AttributeError: 'NoneType' object has no attribute 'getaddrinfo'`. Not a connection error, not a timeout — a None where a DNS resolver used to be. The crash came out of aiohttp's `TCPConnector`, and the trail from that AttributeError to the actual bug is a lesson in how much ordering matters in async teardown.
 
-The report came from [livekit-agents](https://github.com/aio-libs/aiohttp/issues/12497): an STT node schedules a `session.ws_connect()` retry when its websocket drops, and if that retry fires right as the call ends, it collides with `session.close()`. The STT code does the responsible thing and checks `session.closed` before reconnecting. The check passed. The reconnect crashed anyway, because `closed` was still `False` while the resolver was already gone.
+Mason Wilde's [report](https://github.com/aio-libs/aiohttp/issues/12497) came from LiveKit Agents: an STT node schedules a `session.ws_connect()` retry when its websocket drops, and if that retry fires right as the call ends, it collides with `session.close()`. The STT code does the responsible thing and checks `session.closed` before reconnecting. The check passed. The reconnect crashed anyway, because `closed` was still `False` while the resolver was already gone.
 
 ## Two steps in the wrong order
 
@@ -29,7 +29,7 @@ The detail that made this narrow: it only happens on the non-cached DNS path. Wi
 
 ## The fix is ordering plus a guard
 
-The [fix](https://github.com/aio-libs/aiohttp/pull/12787) does two things. First, flip the order — mark the connector closed before touching the resolver:
+Mason had already proposed both production changes in [PR #12498](https://github.com/aio-libs/aiohttp/pull/12498) on May 11, 2026. My later [merged PR #12787](https://github.com/aio-libs/aiohttp/pull/12787) contains the same two production changes and a different regression test. First, flip the order — mark the connector closed before touching the resolver:
 
 ```python
 async def close(self, *, abort_ssl: bool = False) -> None:
@@ -47,7 +47,7 @@ if self._closed:
 res = await self._resolver.resolve(host, port, family=self._family)
 ```
 
-Now the same race — a resolve resuming mid-teardown — gets a `ClientConnectionError` with a message that says what happened, which is the exception aiohttp callers already know how to catch and retry against. The guard matters even with the reorder, because `close()` on the base class awaits real work; an in-flight resolve can still be holding a resolver reference across that await. Defense in depth, but each layer earns its place: the reorder closes the window for `session.closed` checks lying, the guard makes the residual window fail clean.
+Now a non-cached resolve that resumes from a trace callback after the connector has been marked closed gets a `ClientConnectionError` before it calls the resolver. The two changes address different parts of the race: the reorder prevents the closed flag from lagging resolver teardown, and the guard rejects work that has not yet entered the resolver. This is not a guarantee that every lookup already in progress is cancelled or fails with that exception.
 
 ## Testing a race without racing
 
@@ -64,14 +64,16 @@ class FakeResolver(AbstractResolver):
         assert False
 ```
 
-The fake resolver announces it started, then blocks until the closer says go. One task runs `_resolve_host`, another waits for `resolve_started`, fires `close_started`, and calls `connector.close()`. The ordering is deterministic: resolve is in-flight, close runs to completion, resolve resumes. Then a second `_resolve_host` after close asserts it raises `ClientConnectionError`.
+The fake resolver announces it started, then blocks until the closer says go. One task runs `_resolve_host`, another waits for `resolve_started`, fires `close_started`, and calls `connector.close()`. The test coordinates the overlap but does not assert that close completes before the fake lookup resumes. It checks that the already-started lookup returns one result and that a fresh `_resolve_host` after close raises `ClientConnectionError`.
 
-Note the `assert False` in the fake's `close()`: the connector was created with an explicit resolver, so `_resolver_owner` is False and close must never touch it. The test pins that ownership rule down at the same time.
+Note the `assert False` in the fake's `close()`: the connector was created with an explicit resolver, so `_resolver_owner` is False and close must never touch it. That pins down caller-owned resolver behavior, but it means this particular regression does not exercise teardown of the connector-owned `AsyncResolver` that caused the original crash. Mason's trace-callback reproduction in the issue and his earlier PR test cover a different interleaving; they should not be conflated with this merged test.
 
 ## The takeaway
 
 Teardown order is a contract. `closed` is the flag callers use to decide whether to start new work, so anything that makes the object unusable has to happen after the flag flips, or the flag is lying. The old order was individually sensible — release the resolver, then close everything else — but it made the observable state (`closed == False`) diverge from the real state (resolver gone) for exactly long enough to crash a caller doing everything right.
 
-This was also a duplicate that almost got away: the same race was reported in aiohttp#11987 and closed without a fix for lack of a reproduction. The deterministic repro was what made the difference this time. If you hit a heisenbug in teardown, the highest-value thing you can attach to the report isn't a stack trace — it's the interleaving.
+This was also a duplicate that almost got away: the same race was reported in aiohttp#11987 and closed without a fix for lack of a reproduction. Mason's deterministic repro supplied the missing evidence this time. If you hit a heisenbug in teardown, the highest-value thing you can attach to the report isn't a stack trace — it's the interleaving.
 
-My [aiohttp PR #12787](https://github.com/aio-libs/aiohttp/pull/12787) merged on June 2, 2026. [Implementation and test](https://github.com/aio-libs/aiohttp/pull/12787/files).
+My [aiohttp PR #12787](https://github.com/aio-libs/aiohttp/pull/12787) merged on June 2, 2026, followed by the [3.14 backport #12792](https://github.com/aio-libs/aiohttp/pull/12792) and [3.15 backport #12793](https://github.com/aio-libs/aiohttp/pull/12793). The [aiohttp 3.14.1 changelog](https://docs.aiohttp.org/en/v3.14.1/changes.html) credits my handle for the shipped change. [Implementation and test](https://github.com/aio-libs/aiohttp/pull/12787/files).
+
+There is also a downstream source record: [LiveKit Agents 1.9.7's repository lock](https://github.com/livekit/agents/blob/livekit-agents%401.9.7/uv.lock#L294-L300) resolves aiohttp to 3.14.5, whose tagged source [contains the 3.14 backport](https://github.com/aio-libs/aiohttp/compare/70fe11cc54ebb7a0cf08cb2be812d4d977839d9d...v3.14.5). But the [package manifest](https://github.com/livekit/agents/blob/livekit-agents%401.9.7/livekit-agents/pyproject.toml#L32-L43) still allows `aiohttp~=3.10`, so the repository lock does not impose a patched minimum version on consumers. This is evidence from the downstream source tag, not a production deployment, a reporter retest, or proof that the original crash disappeared.
