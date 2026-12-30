@@ -47,3 +47,5 @@ The assertion checks that ready messages drain in the dedicated broker test envi
 This matters to long-lived clients using `result_backend="rpc://"` and repeatedly polling task state. The patch changes terminal-message acknowledgement and local cleanup; it does not make the RPC backend a durable database or eliminate every possible accumulation of unconsumed results. Check the merged change and its read-back trade-off before choosing an upgrade for a particular polling workload.
 
 Implementation reference: [merged commit](https://github.com/celery/celery/commit/1b40d93679ad9ba00541c6a076c34db266f7fbc4) (2026-08-08).
+
+Release status: Celery’s [stable v5.7.0 release notes](https://github.com/celery/celery/releases/tag/v5.7.0) credit #10459, and the [tagged RPC backend](https://github.com/celery/celery/blob/v5.7.0/celery/backends/rpc.py#L342-L366) retains the terminal acknowledgement and non-terminal requeue paths described above. [PyPI lists the 5.7.0 distributions](https://pypi.org/project/celery/5.7.0/); this establishes release and source inclusion, not an independent deployment or runtime retest.
